@@ -186,11 +186,11 @@ impl Handshake {
                 }
                 Ok(Err(e)) => {
                     STATS.tls_fail.inc();
-                    match (addr, crate::probe::ech_retry_configs(&e).filter(|c| !c.is_empty())) {
-                        (Some(addr), Some(configs)) => {
+                    match crate::probe::ech_retry_configs(&e).filter(|c| !c.is_empty()) {
+                        Some(configs) => {
                             warn!(
                                 "ECH rejected by {} with retry_configs (public_name {:?})",
-                                addr,
+                                label,
                                 crate::probe::ech_public_names(&configs)
                             );
                             Err(DohProxyError::EchRetry {
@@ -200,7 +200,7 @@ impl Handshake {
                                     .to_vec(),
                             })
                         }
-                        _ => {
+                        None => {
                             warn!("TLS handshake failed to {}: {}", label, e);
                             Err(DohProxyError::Io(e))
                         }
@@ -233,16 +233,8 @@ impl Handshake {
                 }
                 Ok(Err(BrowserHandshakeError::EchRetry(configs))) => {
                     STATS.tls_fail.inc();
-                    match addr {
-                        Some(addr) => {
-                            warn!("ECH rejected by {} with retry_configs (browser fingerprint)", addr);
-                            Err(DohProxyError::EchRetry { addr, configs })
-                        }
-                        None => Err(DohProxyError::Proxy(format!(
-                            "ECH rejected by {} with retry_configs",
-                            label
-                        ))),
-                    }
+                    warn!("ECH rejected by {} with retry_configs (browser fingerprint)", label);
+                    Err(DohProxyError::EchRetry { addr, configs })
                 }
                 Ok(Err(BrowserHandshakeError::Failed(message))) => {
                     STATS.tls_fail.inc();
@@ -356,6 +348,13 @@ impl DohTlsConnector {
     /// 建连用的 resolver（DoH 关闭时为 None）
     pub fn dns_resolver(&self) -> Option<&Arc<DnsResolver>> {
         self.dns_resolver.as_ref()
+    }
+
+    /// 是否配置了有效的上游代理
+    pub fn has_upstream_proxy(&self) -> bool {
+        self.upstream_proxy
+            .as_ref()
+            .is_some_and(UpstreamProxyConfig::is_valid)
     }
 
     pub fn dns_cache_stats(&self) -> DnsCacheStats {
@@ -738,6 +737,59 @@ impl DohTlsConnector {
             .as_ref()
             .ok_or_else(|| DohProxyError::Dns("DoH resolver is not initialized".to_string()))?;
 
+        // 经上游代理建连时，目标 IP 由上游代理远程解析；本地只需查 ECH 配置，
+        // 若网关收到 retry_configs 则采纳新钥匙并经新隧道重试一次。
+        if self.has_upstream_proxy() {
+            #[allow(unused_mut)]
+            let mut ech_config = match dns_resolver.lookup_ech_config(host).await {
+                Ok(config) => config,
+                Err(e) => {
+                    warn!(
+                        "ECH lookup failed for {}, proceeding without ECH: {}",
+                        host, e
+                    );
+                    None
+                }
+            };
+            #[cfg(feature = "ech")]
+            if ech_config.is_some() {
+                info!("ECH config found for {}, enabling ECH", host);
+            } else {
+                info!("No ECH config for {}, using standard TLS", host);
+            }
+            #[cfg(feature = "ech")]
+            let mut ech_retried = false;
+            loop {
+                let handshake = self
+                    .handshake_for(host, &server_name, h2_alpn, ech_config.as_ref())
+                    .await?;
+                let tcp_stream = self.connect_tcp(host, port).await?;
+                match self.finish_tls(handshake, tcp_stream, host, port).await {
+                    Ok(tls_stream) => {
+                        debug!(
+                            "TLS connect to {}:{} via upstream proxy completed in {} ms",
+                            host,
+                            port,
+                            start.elapsed().as_millis()
+                        );
+                        return Ok((tls_stream, None));
+                    }
+                    #[cfg(feature = "ech")]
+                    Err(DohProxyError::EchRetry { configs, .. }) if !ech_retried => {
+                        ech_retried = true;
+                        let Some(key) = self.adopt_retry_key(host, configs) else {
+                            return Err(DohProxyError::Proxy(
+                                "ECH rejected by upstream proxy without usable retry_configs"
+                                    .to_string(),
+                            ));
+                        };
+                        ech_config = Some(key);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
         // 1. 并行查询 ECH 配置和 IP 地址
         let (ech_config, ip_result) = if self.server_ip.is_some() {
             // server_ip 已指定，只需查 ECH 配置
@@ -772,23 +824,6 @@ impl DohTlsConnector {
         let handshake = self
             .handshake_for(host, &server_name, h2_alpn, ech_config.as_ref())
             .await?;
-
-        if self
-            .upstream_proxy
-            .as_ref()
-            .filter(|proxy| proxy.is_valid())
-            .is_some()
-        {
-            let tcp_stream = self.connect_tcp(host, port).await?;
-            let tls_stream = self.finish_tls(handshake, tcp_stream, host, port).await?;
-            debug!(
-                "TLS connect to {}:{} via upstream proxy completed in {} ms",
-                host,
-                port,
-                start.elapsed().as_millis()
-            );
-            return Ok((tls_stream, None));
-        }
 
         // 2. 赛跑建连：EdgePin 给的首选地址（覆盖域名的赢家 / 粘性 IP）先跑、领先一段时间，
         //    之后同族候选每 250 ms 起跑一个；任一失败立即放行下一个，任一成功立即中止其余。
@@ -836,9 +871,12 @@ impl DohTlsConnector {
                 Err(DohProxyError::EchRetry { addr, configs }) if !ech_retried => {
                     ech_retried = true;
                     let Some(key) = self.adopt_retry_key(host, configs) else {
+                        let target = addr
+                            .map(|a| a.to_string())
+                            .unwrap_or_else(|| "unknown address".to_string());
                         return Err(DohProxyError::Proxy(format!(
                             "ECH rejected by {} without usable retry_configs",
-                            addr
+                            target
                         )));
                     };
                     handshake = self
@@ -1548,7 +1586,7 @@ mod tests {
                     if addr == race_addr(1) {
                         tokio::time::sleep(Duration::from_millis(400)).await;
                         Err(DohProxyError::EchRetry {
-                            addr,
+                            addr: Some(addr),
                             configs: vec![1, 2, 3],
                         })
                     } else {

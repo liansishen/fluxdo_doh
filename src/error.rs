@@ -34,10 +34,14 @@ pub enum DohProxyError {
     #[error("Certificate error: {0}")]
     Certificate(String),
 
-    /// ECH 被拒且服务端给了 retry_configs：换钥匙后对同一地址重试
-    #[error("ECH rejected by {addr}, retry_configs available ({} bytes)", configs.len())]
+    /// ECH 被拒且服务端给了 retry_configs：换钥匙重试
+    #[error(
+        "ECH rejected by {}, retry_configs available ({} bytes)",
+        addr.map(|a| a.to_string()).unwrap_or_else(|| "upstream proxy".to_string()),
+        configs.len()
+    )]
     EchRetry {
-        addr: std::net::SocketAddr,
+        addr: Option<std::net::SocketAddr>,
         configs: Vec<u8>,
     },
 

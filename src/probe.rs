@@ -449,7 +449,7 @@ pub async fn https_request(
         ProbeFailure::EchRejected {
             retry_configs: Some(configs),
         } => DohProxyError::EchRetry {
-            addr: SocketAddr::new(ip, 443),
+            addr: Some(SocketAddr::new(ip, 443)),
             configs,
         },
         // TCP 就连不上单独成错误：调用方可以把它算到这个地址头上

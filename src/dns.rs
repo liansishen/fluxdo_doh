@@ -2890,11 +2890,14 @@ impl DnsResolver {
         timeout: Duration,
         upstream_proxy: Option<&UpstreamProxyConfig>,
     ) -> Result<DohUpstream> {
-        // 走上游代理时由代理解析 DoH 域名，备用节点没有意义；IP 字面量也不需要
+        // 仅当实际通过 HTTP / SOCKS5 上游代理发起 DoH 请求时才交由代理解析，
+        // Shadowsocks 上游不接管 reqwest 客户端，保留备用节点以防直连系统 DNS 解析失败
+        let uses_reqwest_proxy = upstream_proxy
+            .is_some_and(|proxy| proxy.is_valid() && (proxy.is_http() || proxy.is_socks5()));
         let bootstrap_host = uri
             .host()
             .filter(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().is_err())
-            .filter(|_| upstream_proxy.is_none())
+            .filter(|_| !uses_reqwest_proxy)
             .map(|host| host.to_ascii_lowercase());
 
         let Some(host) = bootstrap_host else {

@@ -142,6 +142,12 @@ pub trait Dialer: Send + Sync + 'static {
     }
     /// WebView 经 h2 MITM 发给 `host` 的请求（采它的头顺序与 Client Hints）
     fn observe_webview_request(&self, _host: &str, _headers: &hyper::HeaderMap) {}
+    /// 是否让 Gateway（Dart）与 Mitm（WebView h2 MITM）复用同一上游连接。
+    /// 经上游代理时开启：避免两条独立代理隧道在双栈/轮换出口节点上落到不同出口 IP，
+    /// 让过盾签发与业务重放共享同一条代理隧道与 TLS/HTTP2 会话。
+    fn shares_lanes(&self) -> bool {
+        false
+    }
 }
 
 struct H2Conn {
@@ -347,6 +353,14 @@ impl UpstreamPool {
         *last = now;
     }
 
+    fn effective_lane(&self, lane: Lane) -> Lane {
+        if self.dialer.shares_lanes() {
+            Lane::Gateway
+        } else {
+            lane
+        }
+    }
+
     /// 转发一个请求。`replay` 有值表示请求可以安全重发（幂等且无请求体），给出重建的办法
     pub async fn forward(
         &self,
@@ -357,7 +371,7 @@ impl UpstreamPool {
         replay: Option<Replay>,
     ) -> Result<Response<PoolBody>, PoolError> {
         let key = Key {
-            lane,
+            lane: self.effective_lane(lane),
             host: host.to_string(),
             port,
         };
@@ -398,7 +412,7 @@ impl UpstreamPool {
     /// 只建连不发请求（启动预连）
     pub async fn preconnect(&self, lane: Lane, host: &str, port: u16) {
         let key = Key {
-            lane,
+            lane: self.effective_lane(lane),
             host: host.to_string(),
             port,
         };
@@ -1192,6 +1206,10 @@ impl Dialer for crate::ech::DohTlsConnector {
     fn observe_webview_request(&self, host: &str, headers: &hyper::HeaderMap) {
         crate::ech::DohTlsConnector::observe_webview_request(self, host, headers)
     }
+
+    fn shares_lanes(&self) -> bool {
+        self.has_upstream_proxy()
+    }
 }
 
 #[cfg(test)]
@@ -1315,6 +1333,7 @@ mod tests {
         delay: Duration,
         /// Some = 冒充按浏览器指纹握手的连接
         h2_profile: Option<H2Profile>,
+        shares_lanes: bool,
     }
 
     impl Dialer for TestDialer {
@@ -1353,6 +1372,10 @@ mod tests {
         fn edge(&self) -> Option<&EdgePin> {
             self.edge.as_ref()
         }
+
+        fn shares_lanes(&self) -> bool {
+            self.shares_lanes
+        }
     }
 
     fn pool_for(server: &TestServer, h2: bool, edge: Option<EdgePin>) -> (Arc<UpstreamPool>, Arc<TestDialer>) {
@@ -1365,6 +1388,7 @@ mod tests {
             succeed_first: None,
             delay: Duration::ZERO,
             h2_profile: None,
+            shares_lanes: false,
         })
     }
 
@@ -1383,6 +1407,7 @@ mod tests {
             succeed_first: None,
             delay: Duration::ZERO,
             h2_profile: None,
+            shares_lanes: false,
         }
     }
 
@@ -1666,6 +1691,7 @@ mod tests {
             succeed_first: None,
             delay: Duration::ZERO,
             h2_profile: None,
+            shares_lanes: false,
         }
     }
 
@@ -1849,5 +1875,40 @@ mod tests {
             }
         }
         assert_eq!(pool.h2_count(Lane::Gateway, "example.test", 443), 0);
+    }
+
+    /// 启用共享通道（经上游代理）时，Mitm 与 Gateway 共用同一条上游 h2 连接；未启用时分道建连
+    #[tokio::test]
+    async fn shared_lanes_reuse_one_upstream_connection_across_gateway_and_mitm() {
+        let server = spawn_server(true).await;
+        let (shared_pool, shared_dialer) = pool_with(TestDialer {
+            shares_lanes: true,
+            ..dialer_for(&server)
+        });
+        for lane in [Lane::Mitm, Lane::Gateway] {
+            let req = request(hyper::Method::GET, "/ok", b"");
+            let replay = Replay::capture(&req);
+            let resp = shared_pool
+                .forward(lane, "example.test", 443, req, replay)
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let _ = resp.into_body().collect().await;
+        }
+        assert_eq!(shared_dialer.dials.load(Ordering::SeqCst), 1);
+
+        let split_server = spawn_server(true).await;
+        let (split_pool, split_dialer) = pool_for(&split_server, true, None);
+        for lane in [Lane::Mitm, Lane::Gateway] {
+            let req = request(hyper::Method::GET, "/ok", b"");
+            let replay = Replay::capture(&req);
+            let resp = split_pool
+                .forward(lane, "example.test", 443, req, replay)
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let _ = resp.into_body().collect().await;
+        }
+        assert_eq!(split_dialer.dials.load(Ordering::SeqCst), 2);
     }
 }
